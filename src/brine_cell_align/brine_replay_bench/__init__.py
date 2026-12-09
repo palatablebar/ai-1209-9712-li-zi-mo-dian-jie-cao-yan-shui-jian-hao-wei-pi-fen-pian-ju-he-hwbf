@@ -4,6 +4,7 @@ from .contracts import (
     BenchReport,
     FaultReplayReport,
     FiveWayParityReport,
+    ResumableBenchReport,
     ScenarioOutcome,
 )
 from .service import BrineReplayBenchService
@@ -13,5 +14,6 @@ __all__ = [
     "BrineReplayBenchService",
     "FaultReplayReport",
     "FiveWayParityReport",
+    "ResumableBenchReport",
     "ScenarioOutcome",
 ]

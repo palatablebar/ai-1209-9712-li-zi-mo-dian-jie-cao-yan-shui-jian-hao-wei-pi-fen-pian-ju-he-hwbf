@@ -26,6 +26,15 @@ def build_parser() -> argparse.ArgumentParser:
     bench_cmd.add_argument("--batch-size", type=int, default=50, help="Micro-batch size")
     bench_cmd.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
 
+    rbench_cmd = sub.add_parser(
+        "resumable-bench",
+        help="Compare whole-window direct submit vs disconnected multi-part backfill timing/memory",
+    )
+    rbench_cmd.add_argument("--items", type=int, default=1000, help="Number of readings to process")
+    rbench_cmd.add_argument("--parts", type=int, default=10, help="Number of backfill parts")
+    rbench_cmd.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    rbench_cmd.add_argument("--memory-headroom", type=float, default=3.0, help="Allowed resumable/direct peak-memory ratio")
+
     replay_cmd = sub.add_parser(
         "fault-replay",
         aliases=["fuzz"],
@@ -62,6 +71,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = bench.run_linear_bench(items=args.items, batch_size=args.batch_size, seed=args.seed)
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "resumable-bench":
+        bench = BrineReplayBenchService()
+        report = bench.run_resumable_bench(
+            items=args.items, parts=args.parts, seed=args.seed, memory_headroom=args.memory_headroom
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.within_baseline else 1
 
     if args.command in ("fault-replay", "fuzz"):
         bench = BrineReplayBenchService()

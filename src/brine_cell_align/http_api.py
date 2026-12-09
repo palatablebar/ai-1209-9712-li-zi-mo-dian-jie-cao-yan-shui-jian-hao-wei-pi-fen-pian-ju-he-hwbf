@@ -12,6 +12,12 @@ from brine_cell_align.chlor_policy_wal import (
     PolicyNotFoundError,
 )
 from brine_cell_align.coordinator import BrineCellCoordinator
+from brine_cell_align.resumable_batch import (
+    PartConflictError,
+    SessionNotFoundError,
+    SessionStateError,
+    SessionVoidedError,
+)
 
 REGISTERED_ROUTES = (
     {"method": "GET", "path": "/healthz", "summary": "Service and WAL health probe"},
@@ -20,6 +26,11 @@ REGISTERED_ROUTES = (
     {"method": "POST", "path": "/api/v1/chlor/batches", "summary": "Ingest and commit brine cell micro-batch"},
     {"method": "POST", "path": "/api/v1/chlor/policies/rollback", "summary": "Rollback policy and freeze stale state"},
     {"method": "GET", "path": "/api/v1/chlor/audit", "summary": "Policy checkpoint and batch audit log"},
+    {"method": "POST", "path": "/api/v1/chlor/sessions", "summary": "Open a resumable multi-part batch session"},
+    {"method": "POST", "path": "/api/v1/chlor/sessions/parts", "summary": "Upload (or idempotently retry) one session part"},
+    {"method": "POST", "path": "/api/v1/chlor/sessions/seal", "summary": "Seal a resumable session once all parts are received"},
+    {"method": "POST", "path": "/api/v1/chlor/sessions/commit", "summary": "Run canonical pipeline and commit a sealed session"},
+    {"method": "GET", "path": "/api/v1/chlor/reminders", "summary": "System-adjudicated membrane replacement reminders"},
 )
 
 
@@ -58,6 +69,83 @@ def dispatch_request(
             except ValueError:
                 return 400, {"error": "invalid limit query parameter"}
         return 200, coordinator.get_audit(limit=limit)
+
+    if verb == "GET" and path == "/api/v1/chlor/reminders":
+        session_id = query["session_id"][0] if query.get("session_id") else None
+        state = query["state"][0] if query.get("state") else None
+        return 200, {"reminders": coordinator.list_membrane_reminders(session_id, state=state)}
+
+    if verb == "POST" and path == "/api/v1/chlor/sessions":
+        try:
+            payload = _parse_json_object(body_bytes)
+            result = coordinator.open_resumable_session(
+                str(payload["session_id"]),
+                batch_id=str(payload["batch_id"]),
+                expected_revision=int(payload["expected_revision"]),
+                window_start_ms=int(payload["window_start_ms"]),
+                window_end_ms=int(payload["window_end_ms"]),
+                batch_size=int(payload.get("batch_size", 32)),
+                pad_to_batch=bool(payload.get("pad_to_batch", False)),
+                expected_parts=(None if payload.get("expected_parts") is None else int(payload["expected_parts"])),
+            )
+            return 200, result
+        except SessionStateError as exc:
+            return 409, {"error": str(exc), "code": "SESSION_CONFLICT"}
+        except OptimisticLockError as exc:
+            return 409, {"error": str(exc), "code": "OPTIMISTIC_LOCK_CONFLICT"}
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": str(exc), "code": "BAD_REQUEST"}
+
+    if verb == "POST" and path == "/api/v1/chlor/sessions/parts":
+        try:
+            payload = _parse_json_object(body_bytes)
+            readings = payload["readings"]
+            if not isinstance(readings, list):
+                raise ValueError("readings must be a list")
+            result = coordinator.upload_resumable_part(
+                str(payload["session_id"]), int(payload["part_seq"]), readings
+            )
+            return 200, result
+        except PartConflictError as exc:
+            return 409, {"error": str(exc), "code": "PART_DIGEST_CONFLICT"}
+        except SessionVoidedError as exc:
+            return 423, {"error": str(exc), "code": "SESSION_VOIDED"}
+        except SessionNotFoundError as exc:
+            return 404, {"error": str(exc), "code": "SESSION_NOT_FOUND"}
+        except SessionStateError as exc:
+            return 409, {"error": str(exc), "code": "SESSION_CONFLICT"}
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": str(exc), "code": "BAD_REQUEST"}
+
+    if verb == "POST" and path == "/api/v1/chlor/sessions/seal":
+        try:
+            payload = _parse_json_object(body_bytes)
+            return 200, coordinator.seal_resumable_session(str(payload["session_id"]))
+        except SessionVoidedError as exc:
+            return 423, {"error": str(exc), "code": "SESSION_VOIDED"}
+        except SessionNotFoundError as exc:
+            return 404, {"error": str(exc), "code": "SESSION_NOT_FOUND"}
+        except SessionStateError as exc:
+            return 409, {"error": str(exc), "code": "SESSION_NOT_SEALABLE"}
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": str(exc), "code": "BAD_REQUEST"}
+
+    if verb == "POST" and path == "/api/v1/chlor/sessions/commit":
+        try:
+            payload = _parse_json_object(body_bytes)
+            return 200, coordinator.commit_resumable_session(str(payload["session_id"]))
+        except (OptimisticLockError, IdempotencyConflictError) as exc:
+            return 409, {"error": str(exc), "code": "OPTIMISTIC_LOCK_OR_IDEMPOTENCY_CONFLICT"}
+        except SessionVoidedError as exc:
+            return 423, {"error": str(exc), "code": "SESSION_VOIDED"}
+        except FrozenPolicyError as exc:
+            return 423, {"error": str(exc), "code": "FROZEN_STALE_POLICY"}
+        except SessionNotFoundError as exc:
+            return 404, {"error": str(exc), "code": "SESSION_NOT_FOUND"}
+        except SessionStateError as exc:
+            return 409, {"error": str(exc), "code": "SESSION_CONFLICT"}
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": str(exc), "code": "BAD_REQUEST"}
 
     if verb == "POST" and path == "/api/v1/chlor/batches":
         try:

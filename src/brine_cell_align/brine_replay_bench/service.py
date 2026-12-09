@@ -22,7 +22,7 @@ from brine_cell_align.electrolyzer_feed import (
 from brine_cell_align.membrane_shard_red import MembraneShardRedService
 from brine_cell_align.pinhole_leak_gate import PinholeLeakGateService
 
-from .contracts import BenchReport, FaultReplayReport, FiveWayParityReport, ScenarioOutcome
+from .contracts import BenchReport, FaultReplayReport, FiveWayParityReport, ResumableBenchReport, ScenarioOutcome
 
 
 class BrineReplayBenchService:
@@ -165,6 +165,93 @@ class BrineReplayBenchService:
         merged = self._red.merge_shard_buckets(buckets, policy)
         self._grad.apply_step(self._grad.accumulate_moments(merged, policy), policy)
         return latencies, len(norm_batches)
+
+    def run_resumable_bench(
+        self, items: int = 1000, parts: int = 10, *, seed: int = 42, memory_headroom: float = 3.0,
+    ) -> "ResumableBenchReport":
+        """Compares a whole-window direct submit against a disconnected multi-part backfill.
+
+        The resumable path persists readings across parts and re-runs the canonical pipeline
+        at seal, so its peak memory is bounded by a small constant factor of the direct path
+        while producing identical weights and reduction digest.
+        """
+        import tracemalloc
+
+        from brine_cell_align.coordinator import BrineCellCoordinator
+
+        if items <= 0 or parts <= 0:
+            raise ValueError("items and parts must be positive")
+        window_start = 1_700_000_000_000
+        window_end = window_start + items * 30
+        readings = self.generate_synthetic_readings(items, seed=seed, include_inactive=True)
+        raw = [
+            {
+                "reading_id": r.reading_id, "bank_id": r.bank_id, "cell_slot": r.cell_slot,
+                "event_ms": r.event_ms, "brine_nacl_gpl": r.brine_nacl_gpl, "impurity_ppm": r.impurity_ppm,
+                "current_density_ka": r.current_density_ka, "cell_voltage_v": r.cell_voltage_v,
+                "caustic_pct": r.caustic_pct, "dc_kwh_per_ton": r.dc_kwh_per_ton,
+                "slot_state": r.slot_state, "shard_tag": r.shard_tag, "baseline_offset": r.baseline_offset,
+            }
+            for r in readings
+        ]
+
+        def run_direct() -> dict:
+            coord = BrineCellCoordinator(":memory:")
+            try:
+                return coord.submit_batch(
+                    batch_id="direct-bench", expected_revision=coord.wal.get_snapshot().revision,
+                    raw_readings=[dict(x) for x in raw], window_start_ms=window_start,
+                    window_end_ms=window_end, batch_size=50, pad_to_batch=True,
+                )
+            finally:
+                coord.close()
+
+        def run_resumable() -> dict:
+            coord = BrineCellCoordinator(":memory:")
+            try:
+                coord.open_resumable_session(
+                    "bench-session", batch_id="resumable-bench",
+                    expected_revision=coord.wal.get_snapshot().revision,
+                    window_start_ms=window_start, window_end_ms=window_end,
+                    batch_size=50, pad_to_batch=True, expected_parts=parts,
+                )
+                step = max(1, (len(raw) + parts - 1) // parts)
+                for seq, start in enumerate(range(0, len(raw), step)):
+                    coord.upload_resumable_part("bench-session", seq, [dict(x) for x in raw[start : start + step]])
+                return coord.commit_resumable_session("bench-session")
+            finally:
+                coord.close()
+
+        t0 = time.perf_counter()
+        direct_report = run_direct()
+        direct_elapsed = max((time.perf_counter() - t0) * 1000.0, 1e-6)
+        tracemalloc.start()
+        run_direct()
+        _, direct_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        t0 = time.perf_counter()
+        resumable_report = run_resumable()
+        resumable_elapsed = max((time.perf_counter() - t0) * 1000.0, 1e-6)
+        tracemalloc.start()
+        run_resumable()
+        _, resumable_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        weights_match = list(direct_report["weights"]) == list(resumable_report["weights"]) \
+            and direct_report["bias"] == resumable_report["bias"]
+        digest_match = direct_report["metrics"]["reduction_digest"] == resumable_report["metrics"]["reduction_digest"]
+        memory_ratio = resumable_peak / max(direct_peak, 1)
+        elapsed_ratio = resumable_elapsed / max(direct_elapsed, 1e-6)
+        return ResumableBenchReport(
+            items=items, parts=parts,
+            direct_elapsed_ms=round(direct_elapsed, 3), resumable_elapsed_ms=round(resumable_elapsed, 3),
+            direct_peak_memory_kb=round(direct_peak / 1024.0, 2),
+            resumable_peak_memory_kb=round(resumable_peak / 1024.0, 2),
+            memory_ratio=round(memory_ratio, 3), elapsed_ratio=round(elapsed_ratio, 3),
+            weights_match=weights_match, reduction_digest_match=digest_match,
+            within_baseline=weights_match and digest_match and memory_ratio <= memory_headroom,
+        )
 
     def run_fault_replay(self, seed: int = 42) -> FaultReplayReport:
         outcomes: list[ScenarioOutcome] = []

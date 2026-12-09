@@ -11,8 +11,9 @@
 - `src/brine_cell_align/membrane_shard_red/`：基于规范样本键的高精度 `Decimal` 矩统计与分片合并归约
 - `src/brine_cell_align/caustic_grad_step/`：确定性能耗回归梯度累积、范数裁剪与衰减步进调度
 - `src/brine_cell_align/pinhole_leak_gate/`：离子膜针孔压降漂移异常隔离、对拍校验与换膜预警裁决
+- `src/brine_cell_align/resumable_batch/`：断线分次补传的可恢复会话、分片幂等去重、旁路/越界隔离与系统裁定的换膜提醒
 - `src/brine_cell_align/chlor_policy_wal/`：SQLite WAL 盐水策略版本账本、检查点快照、幂等提交与乐观锁回滚
-- `src/brine_cell_align/brine_replay_bench/`：逐条/微批/整批/乱序/分片五态等价验证与线性内存基准
+- `src/brine_cell_align/brine_replay_bench/`：逐条/微批/整批/乱序/分片五态等价验证、补传对拍与线性内存基准
 - `src/brine_cell_align/coordinator.py`：跨模块版本传播与批处理流水线协调器
 - `src/brine_cell_align/cli.py` 与 `http_api.py`：命令行诊断入口与标准库 HTTP API
 
@@ -27,6 +28,9 @@ PYTHONPATH=src python3 -m brine_cell_align.cli demo
 
 # 运行线性扩展与内存基准
 PYTHONPATH=src python3 -m brine_cell_align.cli bench --items 1500 --batch-size 50
+
+# 运行整窗直传 vs 断线分次补传的耗时/峰值内存对拍（千条采样）
+PYTHONPATH=src python3 -m brine_cell_align.cli resumable-bench --items 1000 --parts 10
 
 # 运行五态等价与异常回放
 PYTHONPATH=src python3 -m brine_cell_align.cli fault-replay

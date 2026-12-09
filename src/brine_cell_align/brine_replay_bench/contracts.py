@@ -66,9 +66,40 @@ class ScenarioOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class ResumableBenchReport:
+    """Timing/memory comparison between whole-window direct submit and multi-part backfill."""
+
+    items: int
+    parts: int
+    direct_elapsed_ms: float
+    resumable_elapsed_ms: float
+    direct_peak_memory_kb: float
+    resumable_peak_memory_kb: float
+    memory_ratio: float
+    elapsed_ratio: float
+    weights_match: bool
+    reduction_digest_match: bool
+    within_baseline: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "items": self.items,
+            "parts": self.parts,
+            "direct_elapsed_ms": self.direct_elapsed_ms,
+            "resumable_elapsed_ms": self.resumable_elapsed_ms,
+            "direct_peak_memory_kb": self.direct_peak_memory_kb,
+            "resumable_peak_memory_kb": self.resumable_peak_memory_kb,
+            "memory_ratio": self.memory_ratio,
+            "elapsed_ratio": self.elapsed_ratio,
+            "weights_match": self.weights_match,
+            "reduction_digest_match": self.reduction_digest_match,
+            "within_baseline": self.within_baseline,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class FaultReplayReport:
     """Aggregated result of adversarial fault replay checks."""
-
     passed: bool
     scenarios_run: int
     scenarios_passed: int

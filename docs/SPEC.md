@@ -33,6 +33,19 @@
 - `POST /api/v1/chlor/batches`：提交电解槽微批采样，返回归约摘要、更新权重、针孔预警与提交结果
 - `POST /api/v1/chlor/policies/rollback`：按目标版本与期望修订号回滚策略并冻结旧版状态
 - `GET /api/v1/chlor/audit`：查询最近检查点与审计事件流
+- `POST /api/v1/chlor/sessions`：打开可恢复批次会话（断线分次补传），绑定当前策略版本/修订号与时间窗
+- `POST /api/v1/chlor/sessions/parts`：上传会话的一个分片；同 `(session_id, part_seq)` 同摘要重放返回去重结果且不重复入模，摘要冲突返回 409
+- `POST /api/v1/chlor/sessions/seal`：收齐分片后密封会话（`expected_parts` 未收齐时拒绝密封）
+- `POST /api/v1/chlor/sessions/commit`：对会话内全部有效读数运行规范归约管线并提交，结果与整窗直传逐位一致
+- `GET /api/v1/chlor/reminders`：查询系统裁定的换膜提醒（可按 `session_id`、`state` 过滤）
+
+## 3A. 断线补传、去重与换膜提醒语义
+
+1. **分次补传等价**：会话内分片在接入边界按规范键 `(bank_id, cell_slot, event_ms, reading_id)` 去重，密封后对全部有效读数复用与整窗直传完全相同的 feed→norm→reduce→grad→gate 管线，归约摘要、权重与偏置逐位一致。
+2. **重试不重复入模**：分片以 `(session_id, part_seq)` 为幂等键并记录分片摘要；相同摘要重放直接返回既有计数，读数不重复落库、不重复进入模型；跨分片重复读数按规范键只保留一次。
+3. **旁路与越界隔离**：非 `ACTIVE` 槽位（`STANDBY`/`BYPASS`/`PAD`）在接入边界以 `INACTIVE_SLOT_EXCLUDED` 拒绝，越窗读数以 `FUTURE_WINDOW_LEAK`/`EXPIRED_LATE_SAMPLE` 拒绝，均不进入模型，仅保留隔离台账。
+4. **回滚作废**：策略回滚或批次撤回在同一 `BEGIN IMMEDIATE` 事务内，将所有未结（`OPEN`/`SEALED`）会话原子置为 `VOIDED` 并挂起其待发提醒；已 `COMMITTED` 会话不受影响。作废会话的后续上传/提交返回 423。
+5. **换膜提醒由系统裁定**：提醒在每个分片到达后基于累计证据重算。硬逃逸（≥`3.5×` 漂移限）当片立即派发，普通针孔级（≥`2.4×`）需跨两个独立分片确认后派发，`WATCH` 级证据保留至密封由闸门裁决，高电流密度且小漂移的长尾样本仅累计长尾计数、不升级。密封提交时按最终闸门结论对账，无告警单元格的待处理证据置为 `CLEARED`。
 
 ## 4. 数值稳定性与等价要求
 

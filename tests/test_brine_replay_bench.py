@@ -59,6 +59,15 @@ class TestBrineReplayBench(unittest.TestCase):
                 self.policy,
             )
 
+    def test_resumable_bench_matches_direct_and_holds_memory_baseline(self) -> None:
+        report = self.bench.run_resumable_bench(items=240, parts=6, seed=23)
+        self.assertTrue(report.weights_match)
+        self.assertTrue(report.reduction_digest_match)
+        self.assertTrue(report.within_baseline)
+        self.assertLessEqual(report.memory_ratio, 3.0)
+        self.assertGreater(report.resumable_peak_memory_kb, 0.0)
+        self.assertGreater(report.direct_peak_memory_kb, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

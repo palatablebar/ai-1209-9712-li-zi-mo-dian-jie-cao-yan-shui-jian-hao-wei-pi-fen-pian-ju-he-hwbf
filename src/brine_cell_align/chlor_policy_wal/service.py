@@ -5,8 +5,9 @@ import json
 import sqlite3
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .contracts import (
     BatchCommitReceipt,
@@ -21,6 +22,19 @@ from .contracts import (
 
 DEFAULT_WEIGHTS = (12.5, 4.2, 18.0, 22.0, -6.5)
 DEFAULT_BIAS = 2180.0
+
+
+@dataclass(frozen=True, slots=True)
+class RollbackContext:
+    """Information handed to rollback listeners so they can void dependent state atomically."""
+
+    action: str
+    target_version: str
+    pre_revision: int
+    post_revision: int
+    reason: str
+    now_ms: int
+    batch_id: str | None = None
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS policy_versions (
@@ -79,13 +93,30 @@ class ChlorPolicyWalService:
         if self._db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
+        # Listeners fired inside the rollback/retraction transaction so dependent
+        # state (e.g. open resumable batches) is voided atomically.
+        self._rollback_hooks: list[Callable[["RollbackContext"], None]] = []
         self._init_schema()
 
     def close(self) -> None:
         self._conn.close()
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Shared SQLite connection for co-located domain services (same WAL, same tx)."""
+        return self._conn
+
+    def add_rollback_hook(self, hook: Callable[["RollbackContext"], None]) -> None:
+        """Register a callback invoked within every rollback/retraction transaction."""
+        self._rollback_hooks.append(hook)
+
+    def _fire_rollback_hooks(self, ctx: "RollbackContext") -> None:
+        for hook in list(self._rollback_hooks):
+            hook(ctx)
+
     @contextmanager
-    def _tx(self) -> Iterator[int]:
+    def transaction(self) -> Iterator[int]:
+        """Public BEGIN IMMEDIATE transaction shared with co-located services."""
         now_ms = int(time.time() * 1000)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -94,6 +125,11 @@ class ChlorPolicyWalService:
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
+    @contextmanager
+    def _tx(self) -> Iterator[int]:
+        with self.transaction() as now_ms:
+            yield now_ms
 
     def _init_schema(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
@@ -244,6 +280,7 @@ class ChlorPolicyWalService:
             self._update_ledger(target_version, new_rev, step_count, weights, bias, digest, now_ms)
             self._save_checkpoint(target_version, new_rev, step_count, weights, bias, digest, now_ms)
             self._record_audit("ROLLBACK_POLICY", target_version, new_rev, None, {"from_rev": cur_rev, "reason": reason, "restored_digest": digest}, now_ms)
+            self._fire_rollback_hooks(RollbackContext("ROLLBACK_POLICY", target_version, cur_rev, new_rev, reason, now_ms))
             frozen_v, frozen_r = self._load_frozen()
             return RollbackReceipt("ROLLBACK_POLICY", target_version, cur_rev, new_rev, frozen_v, frozen_r, digest, reason)
 
@@ -267,6 +304,7 @@ class ChlorPolicyWalService:
             self._update_ledger(target_version, new_rev, step_count, weights, bias, digest, now_ms)
             self._save_checkpoint(target_version, new_rev, step_count, weights, bias, digest, now_ms)
             self._record_audit("RETRACT_BATCH", target_version, new_rev, batch_id, {"pre_rev": pre_rev, "reason": reason, "restored_digest": digest}, now_ms)
+            self._fire_rollback_hooks(RollbackContext("RETRACT_BATCH", target_version, cur_rev, new_rev, reason, now_ms, batch_id=batch_id))
             frozen_v, frozen_r = self._load_frozen()
             return RollbackReceipt("RETRACT_BATCH", target_version, cur_rev, new_rev, frozen_v, frozen_r, digest, reason)
 

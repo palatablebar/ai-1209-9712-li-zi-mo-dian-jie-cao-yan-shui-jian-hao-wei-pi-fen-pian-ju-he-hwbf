@@ -9,6 +9,9 @@ demo:
 bench:
 	PYTHONPATH=src python3 -m brine_cell_align.cli bench --items 1500 --batch-size 50
 
+resumable-bench:
+	PYTHONPATH=src python3 -m brine_cell_align.cli resumable-bench --items 1000 --parts 10
+
 fault-replay:
 	PYTHONPATH=src python3 -m brine_cell_align.cli fault-replay
 
